@@ -1969,7 +1969,9 @@ class VariableBuilder:
             stream_source = AttrSource(self.source, "stream")
             stream_var = VariableBuilder(self.tx, stream_source)(value.stream)
             # type: ignore[arg-type]
-            return StreamContextVariable.create(self.tx, stream_var)
+            return StreamContextVariable.create(
+                self.tx, stream_var, stream_context_class=type(value)
+            )
         elif isinstance(value, torch.Stream):
             self.install_guards(GuardBuilder.TYPE_MATCH)
             if self.source == self.tx.symbolic_stream_state.current_stream_source:
