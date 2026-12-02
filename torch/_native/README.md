@@ -23,6 +23,10 @@ import when their dependencies and versions are supported. Eligible SM10.x calls
 use them by default; floating-point results may differ from ATen within operator
 tolerances. `TORCH_DISABLE_NATIVE_JIT=1` skips JIT registration.
 
+When embedded pointwise AOT kernels are present, eligible SM10.x arithmetic,
+transpose and RNG calls also use them by default, without requiring the CuTeDSL
+runtime. They use the same scalar math as the JIT kernels.
+
 Runtime DSL, operator and dispatch-key filters affect JIT overrides only. Operator
 symbols match exactly: use `add.Tensor`, `add_.Tensor` and `add.out` to disable all
 three variants, or query `torch.backends.python_native.get_dsl_operations`.
