@@ -154,18 +154,6 @@ class TestXpu(TestCase):
         self.assertEqual(solution, torch.tensor([[1.0], [2.0]], device="xpu"))
         self.assertEqual(cloned, a)
 
-    def test_mixed_dtype_binary_low_precision_out(self):
-        # The float input must not be rounded to the output dtype before the op.
-        for dtype in (torch.bfloat16, torch.half):
-            for n in (1, 16383, 16384, 65537):
-                a = torch.randn(n, device="xpu").to(dtype)
-                b = torch.randn(n, device="xpu")
-                out = torch.empty(n, device="xpu", dtype=dtype)
-                torch.add(a, b, out=out)
-                out, a, b = out.cpu(), a.cpu(), b.cpu()
-                expected = (a.float() + b).to(dtype)
-                self.assertEqual(out, expected, atol=0, rtol=0)
-
     def test_vectorized_elementwise_remainder_sizes(self):
         # Sizes around the CUDA vectorized kernel's 256 / 1024 / 4096 remainder
         # boundaries, alone and after full blocks.
