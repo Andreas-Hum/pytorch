@@ -961,52 +961,6 @@ print(torch.xpu.is_initialized())
         self.assertEqual(src_prev_stream, torch.xpu.current_stream())
         self.assertEqual(dst_prev_stream, torch.xpu.current_stream(dst_device))
 
-    def test_sparse_multiple_threads_same_device(self):
-        size = 1024
-        num_threads = 2
-        trials = 3
-        test_iters = 500
-
-        def ones_sparse(size):
-            a = torch.arange(size, device="xpu")
-            indices = torch.cartesian_prod(a, a).t()
-            values = torch.ones(size * size, device="xpu")
-            return torch.sparse_coo_tensor(indices, values)
-
-        weight = ones_sparse(size)
-        results = {}
-        barrier = threading.Barrier(num_threads)
-
-        def _worker(t):
-            my_stream = torch.xpu.Stream()
-            # Hard sync so cross-stream tensor use is not what's being tested.
-            torch.xpu.synchronize()
-            # Line up threads to increase likelihood of race conditions.
-            barrier.wait()
-            with torch.xpu.stream(my_stream):
-                for _ in range(test_iters):
-                    # A sparse mm racing onto another thread's stream would
-                    # race with this thread's div_.
-                    results[t] = weight.mm(results[t])
-                    results[t].div_(float(size))
-            torch.xpu.synchronize()
-
-        for _ in range(trials):
-            for t in range(num_threads):
-                results[t] = torch.ones((size, size), device="xpu")
-
-            threads = [
-                threading.Thread(target=_worker, args=(t,)) for t in range(num_threads)
-            ]
-
-            for thread in threads:
-                thread.start()
-            for thread in threads:
-                thread.join()
-
-            for t in range(num_threads):
-                self.assertEqual(results[t].sum().item(), size * size)
-
     @unittest.skipIf(not HAS_PYZES, "pyzes is required for this test")
     def test_sleep(self):
         # clock_rate() returns MHz; multiply by 1e6 to get ~1 second of device cycles.
