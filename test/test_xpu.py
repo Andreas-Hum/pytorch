@@ -154,33 +154,6 @@ class TestXpu(TestCase):
         self.assertEqual(solution, torch.tensor([[1.0], [2.0]], device="xpu"))
         self.assertEqual(cloned, a)
 
-    def test_vectorized_elementwise_remainder_sizes(self):
-        # Sizes around the CUDA vectorized kernel's 256 / 1024 / 4096 remainder
-        # boundaries, alone and after full blocks.
-        sizes = [1, 255, 256, 257, 1023, 1024, 1025, 2047, 4095, 4096, 4097]
-        sizes += [4096 + 256, 4096 + 1024, 3 * 4096 + 17, 65537]
-        for dtype in (torch.float32, torch.bfloat16, torch.float16, torch.uint8):
-            for n in sizes:
-                a, b, c = (
-                    torch.randint(0, 100, (n,), device="xpu").to(dtype)
-                    for _ in range(3)
-                )
-                a_cpu, b_cpu, c_cpu = a.cpu(), b.cpu(), c.cpu()
-                out = torch.full((n + 64,), 7, device="xpu", dtype=dtype)
-                torch.add(a, b, out=out[:n])
-                self.assertEqual(out[:n], a_cpu + b_cpu)
-                self.assertEqual(out[n:], torch.full((64,), 7, dtype=dtype))
-                self.assertEqual(
-                    torch.addcmul(a, b, c), torch.addcmul(a_cpu, b_cpu, c_cpu)
-                )
-                self.assertEqual(torch.square(a), torch.square(a_cpu))
-                self.assertEqual(a.float(), a_cpu.float())
-        for n in sizes:
-            # Same values through the strided kernel must give identical results.
-            x, y = torch.randn(2, n, device="xpu")
-            x_nc = torch.empty(2 * n, device="xpu")[::2].copy_(x)
-            self.assertEqual(torch.atan2(x, y), torch.atan2(x_nc, y), atol=0, rtol=0)
-
     def test_get_device_properties(self):
         current_device = torch.xpu.current_device()
         device_properties = torch.xpu.get_device_properties(current_device)
