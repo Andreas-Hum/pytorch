@@ -2612,7 +2612,8 @@ if __name__ == "__main__":
                 self.assertEqual(live_blocks(pool), 1)
             with self.assertRaises(RuntimeError):
                 capture_stream.synchronize()
-            # XPU doesn't invalidate the capture on a failed sync (intel/torch-xpu-ops#6337).
+            # A failed sync doesn't invalidate an XPU capture (intel/torch-xpu-ops#6337);
+            # rejoin the fork, or native recording fails capture_end() on unjoined forks.
             capture_stream.wait_stream(auxiliary_stream)
             g.capture_end()
         del root
