@@ -3,6 +3,7 @@
 import copy
 import dataclasses
 import functools
+import traceback
 import unittest
 from typing import Any, NamedTuple
 from unittest.mock import patch
@@ -13,6 +14,7 @@ import torch.distributed._functional_collectives as funcol
 import torch.nn as nn
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import fully_shard, MixedPrecisionPolicy
+from torch.distributed.fsdp._fully_shard import _fsdp_collectives
 from torch.distributed.fsdp._fully_shard._fsdp_collectives import (
     _get_gradient_divide_factors,
     foreach_reduce_scatter_copy_in,
@@ -1787,6 +1789,280 @@ class TestFullyShardMixedPrecisionCasts(FSDPTestMultiThread):
         model.weight.requires_grad_(True)
         with self.assertRaisesRegex(ValueError, "grad_dtype=None requires"):
             model(inp).sum().backward()
+
+
+class TestFullyShardGradCastStream(FSDPTestContinuous):
+    world_size = min(4, torch.get_device_module(device_type).device_count())
+
+    def _make_model(
+        self,
+        mesh,
+        reshard_after_forward: bool,
+        in_current_stream: bool,
+        mixed_dtype: bool = False,
+    ) -> nn.Module:
+        torch.manual_seed(42)
+        model = nn.Sequential(*[MLP(64, torch.device("cpu")) for _ in range(3)])
+        if mixed_dtype:
+            for mlp in model:
+                for name, param in mlp.named_parameters():
+                    if name != "out_proj.bias":
+                        param.grad_dtype = torch.bfloat16
+        mp_policy = MixedPrecisionPolicy(
+            param_dtype=torch.bfloat16,
+            reduce_dtype=torch.float32 if mixed_dtype else torch.bfloat16,
+        )
+        for mlp in model:
+            fully_shard(
+                mlp,
+                mesh=mesh,
+                reshard_after_forward=reshard_after_forward,
+                mp_policy=mp_policy,
+            )
+        fully_shard(
+            model,
+            mesh=mesh,
+            reshard_after_forward=reshard_after_forward,
+            mp_policy=mp_policy,
+        )
+        model.set_sharded_grads_in_current_stream(in_current_stream)
+        return model
+
+    def _check(self, errors: list[str], actual, expected, what: str) -> None:
+        try:
+            self.assertEqual(actual, expected, atol=0, rtol=0)
+        except AssertionError as e:
+            errors.append(f"{what}: {e}")
+
+    def _assert_no_errors_on_any_rank(self, errors: list[str]) -> None:
+        all_errors: list[list[str] | None] = [None] * self.world_size
+        dist.all_gather_object(all_errors, errors)
+        for rank, rank_errors in enumerate(all_errors):
+            self.assertEqual(rank_errors, [], msg=f"rank {rank}")
+
+    def _check_grad_streams(
+        self, errors: list[str], model: nn.Module, enable: bool, hsdp: bool, what: str
+    ) -> None:
+        torch.cuda.synchronize()
+        snapshot = torch.cuda.memory._snapshot()
+        torch.cuda.synchronize()
+        blocks = [
+            (block["address"], block["size"], segment["stream"])
+            for segment in snapshot["segments"]
+            for block in segment["blocks"]
+            if block["state"] == "active_allocated"
+        ]
+        params = list(model.parameters())
+        streams = []
+        for param in params:
+            ptr = param.grad.to_local().untyped_storage().data_ptr()
+            for start, size, stream in blocks:
+                if start <= ptr < start + size:
+                    streams.append(stream)
+                    break
+        comm_ctx = model._get_fsdp_state()._comm_ctx
+        post_reduce_stream = (
+            comm_ctx.all_reduce_stream if hsdp else comm_ctx.reduce_scatter_stream
+        )
+        expected = (
+            torch.cuda.current_stream().cuda_stream
+            if enable
+            else post_reduce_stream.cuda_stream
+        )
+        self._check(errors, len(streams), len(params), f"{what} matched grads")
+        self._check(errors, streams, [expected] * len(streams), f"{what} grad streams")
+
+    def _check_parity(
+        self, errors: list[str], models: dict[bool, nn.Module], what: str
+    ) -> None:
+        for i, (p_off, p_on) in enumerate(
+            zip(models[False].parameters(), models[True].parameters(), strict=True)
+        ):
+            self._check(errors, p_on.to_local(), p_off.to_local(), f"{what} param {i}")
+            grad_off, grad_on = p_off.grad, p_on.grad
+            self._check(
+                errors,
+                None if grad_on is None else grad_on.to_local(),
+                None if grad_off is None else grad_off.to_local(),
+                f"{what} grad {i}",
+            )
+
+    @skip_if_lt_x_gpu(2)
+    @unittest.skipIf(DISTRIBUTED_BACKEND != "nccl", "Requires NCCL backend")
+    @unittest.skipIf(not TEST_CUDA, "Needs the CUDA caching allocator snapshot")
+    def test_grad_cast_on_current_stream(self):
+        mesh_shapes = [(self.world_size,)]
+        if self.world_size >= 4:
+            mesh_shapes.append((2, self.world_size // 2))
+        errors: list[str] = []
+        self.run_subtests(
+            {
+                "mesh_shape": mesh_shapes,
+                "reshard_after_forward": [True, False],
+                "mixed_dtype": [False, True],
+            },
+            self._test_grad_cast_on_current_stream,
+            errors,
+        )
+        self._assert_no_errors_on_any_rank(errors)
+
+    def _test_grad_cast_on_current_stream(
+        self, errors: list[str], **subtest_kwargs: Any
+    ) -> None:
+        subtest_errors: list[str] = []
+        try:
+            self._run_grad_cast_subtest(subtest_errors, **subtest_kwargs)
+        except Exception:
+            subtest_errors.append(traceback.format_exc())
+        errors.extend(f"{subtest_kwargs}: {error}" for error in subtest_errors)
+
+    def _run_grad_cast_subtest(
+        self,
+        errors: list[str],
+        mesh_shape: tuple[int, ...],
+        reshard_after_forward: bool,
+        mixed_dtype: bool,
+    ):
+        names = ("replicate", "shard") if len(mesh_shape) == 2 else None
+        mesh = init_device_mesh(device_type.type, mesh_shape, mesh_dim_names=names)
+        models = {
+            enable: self._make_model(mesh, reshard_after_forward, enable, mixed_dtype)
+            for enable in (False, True)
+        }
+        optim_cls = (
+            functools.partial(torch.optim.SGD, foreach=False)
+            if mixed_dtype
+            else functools.partial(torch.optim.Adam, foreach=True)
+        )
+        optims = {
+            enable: optim_cls(model.parameters(), lr=1e-2)
+            for enable, model in models.items()
+        }
+        allocate = _fsdp_collectives._allocate_sharded_grad_outputs
+        num_uncast_copies: list[int] = []
+
+        def recording_allocate(runs, copy_uncast, reduce_dtype, device):
+            outputs = allocate(runs, copy_uncast, reduce_dtype, device)
+            num_uncast_copies.extend(
+                1 for o in outputs if o is not None and o.dtype == reduce_dtype
+            )
+            return outputs
+
+        torch.manual_seed(42 + self.rank + 1)
+        num_iters = 6
+        with patch.object(
+            _fsdp_collectives, "_allocate_sharded_grad_outputs", recording_allocate
+        ):
+            for iter_idx in range(num_iters):
+                inp = torch.randn((8, 64), device=device_type.type)
+                for enable, model in models.items():
+                    optims[enable].zero_grad(set_to_none=(iter_idx % 2 == 0))
+                    model(inp).sum().backward()
+                    if iter_idx % 2 == 0:
+                        what = f"iter {iter_idx} enable {enable}"
+                        self._check_grad_streams(
+                            errors, model, enable, len(mesh_shape) == 2, what
+                        )
+                self._check_parity(errors, models, f"iter {iter_idx} backward")
+                for optim in optims.values():
+                    optim.step()
+                self._check_parity(errors, models, f"iter {iter_idx} step")
+        expected_uncast_copies = (
+            num_iters // 2 * len(models[True]) if mixed_dtype else 0
+        )
+        self._check(
+            errors, len(num_uncast_copies), expected_uncast_copies, "uncast copies"
+        )
+        if mixed_dtype:
+            grad_dtypes = {param.grad.dtype for param in models[True].parameters()}
+            if grad_dtypes != {torch.bfloat16, torch.float32}:
+                errors.append(f"grad dtypes: {grad_dtypes}")
+
+    @skip_if_lt_x_gpu(2)
+    @unittest.skipIf(DISTRIBUTED_BACKEND != "nccl", "Requires NCCL backend")
+    @unittest.skipIf(not TEST_CUDA, "Needs the CUDA caching allocator snapshot")
+    def test_grad_cast_on_current_stream_no_all_reduce_microbatch(self):
+        mesh = init_device_mesh(
+            device_type.type,
+            (2, self.world_size // 2),
+            mesh_dim_names=("replicate", "shard"),
+        )
+        models = {
+            enable: self._make_model(mesh, True, enable) for enable in (False, True)
+        }
+        optims = {
+            enable: torch.optim.Adam(model.parameters(), lr=1e-2, foreach=True)
+            for enable, model in models.items()
+        }
+        allocate = _fsdp_collectives._allocate_sharded_grad_outputs
+        num_allocations: list[int] = []
+
+        def counting_allocate(*args):
+            num_allocations.append(1)
+            return allocate(*args)
+
+        torch.manual_seed(42 + self.rank + 1)
+        errors: list[str] = []
+        with patch.object(
+            _fsdp_collectives, "_allocate_sharded_grad_outputs", counting_allocate
+        ):
+            for iter_idx in range(4):
+                inps = [torch.randn((8, 64), device=device_type.type) for _ in range(2)]
+                for enable, model in models.items():
+                    what = f"iter {iter_idx} enable {enable}"
+                    optims[enable].zero_grad()
+                    model.set_requires_all_reduce(False)
+                    num_allocations.clear()
+                    model(inps[0]).sum().backward()
+                    self._check(errors, len(num_allocations), 0, f"{what} no-AR allocs")
+                    model.set_requires_all_reduce(True)
+                    num_allocations.clear()
+                    model(inps[1]).sum().backward()
+                    self._check(
+                        errors,
+                        len(num_allocations),
+                        len(model) if enable else 0,
+                        f"{what} AR allocs",
+                    )
+                    self._check_grad_streams(errors, model, enable, True, what)
+                self._check_parity(errors, models, f"iter {iter_idx} backward")
+                for optim in optims.values():
+                    optim.step()
+                self._check_parity(errors, models, f"iter {iter_idx} step")
+        self._assert_no_errors_on_any_rank(errors)
+
+    @skip_if_lt_x_gpu(2)
+    @unittest.skipIf(DISTRIBUTED_BACKEND != "nccl", "Requires NCCL backend")
+    @unittest.skipIf(not TEST_CUDA, "Needs the CUDA caching allocator")
+    def test_grad_cast_on_current_stream_optimizer_in_backward(self):
+        mesh = init_device_mesh(device_type.type, (self.world_size,))
+        models = {
+            enable: self._make_model(mesh, True, enable) for enable in (False, True)
+        }
+        step_in_hook = [False]
+        for model in models.values():
+            param_to_optim: dict[torch.Tensor, torch.optim.Optimizer] = {
+                param: torch.optim.Adam([param], lr=1e-2)
+                for param in model.parameters()
+            }
+
+            def optim_hook(param: torch.Tensor, param_to_optim=param_to_optim) -> None:
+                if step_in_hook[0]:
+                    param_to_optim[param].step()
+                    param.grad = None
+
+            for param in model.parameters():
+                param.register_post_accumulate_grad_hook(optim_hook)
+        torch.manual_seed(42 + self.rank + 1)
+        errors: list[str] = []
+        for iter_idx in range(6):
+            inps = [torch.randn((8, 64), device=device_type.type) for _ in range(2)]
+            for model in models.values():
+                for microbatch_idx, inp in enumerate(inps):
+                    step_in_hook[0] = microbatch_idx == len(inps) - 1
+                    model(inp).sum().backward()
+            self._check_parity(errors, models, f"iter {iter_idx}")
+        self._assert_no_errors_on_any_rank(errors)
 
 
 if __name__ == "__main__":
