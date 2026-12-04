@@ -6162,6 +6162,62 @@ class TestKLDevice(DistributionsTestCase):
         )
         self.assertEqual(expected_kl, actual_kl)
 
+    @set_default_dtype(torch.double)
+    def test_kl_wishart_batched(self):
+        # Regression test for https://github.com/pytorch/pytorch/issues/202966
+        lower_cholesky = transform_to(constraints.lower_cholesky)
+        df = [
+            torch.tensor([[3.0, 4.0, 6.0], [10.0, 3.5, 50.0]]),
+            torch.tensor([3.0, 8.0, 4.5]),
+        ]
+        scale_tril = [
+            lower_cholesky(torch.randn(2, 3, 3, 3)),
+            lower_cholesky(torch.randn(3, 3, 3)),
+        ]
+        # The Bregman divergence is right for unbatched distributions.
+        expected_kl = torch.stack(
+            [
+                torch.stack(
+                    [
+                        _kl_expfamily_expfamily(
+                            Wishart(df[0][i, j], scale_tril=scale_tril[0][i, j]),
+                            Wishart(df[1][j], scale_tril=scale_tril[1][j]),
+                        )
+                        for j in range(3)
+                    ]
+                )
+                for i in range(2)
+            ]
+        )
+        q = Wishart(df[1], scale_tril=scale_tril[1])
+        actual_kl = kl_divergence(Wishart(df[0], scale_tril=scale_tril[0]), q)
+        self.assertEqual(expected_kl, actual_kl)
+        # A Python float df is broadcast over the batch of scale matrices.
+        self.assertEqual(
+            kl_divergence(Wishart(5.0, scale_tril=scale_tril[0]), q),
+            kl_divergence(
+                Wishart(torch.full((2, 3), 5.0), scale_tril=scale_tril[0]), q
+            ),
+        )
+
+    @set_default_dtype(torch.double)
+    def test_kl_wishart_grad(self):
+        # The KL must depend on the parameters of p (and q) through autograd.
+        lower_cholesky = transform_to(constraints.lower_cholesky)
+
+        def kl(df_p, x_p, df_q, x_q):
+            p = Wishart(df_p, scale_tril=lower_cholesky(x_p))
+            q = Wishart(df_q, scale_tril=lower_cholesky(x_q))
+            return kl_divergence(p, q)
+
+        inputs = (
+            torch.tensor([4.0, 6.5]),
+            torch.randn(2, 3, 3),
+            torch.tensor(5.0),
+            torch.randn(3, 3),
+        )
+        self.assertTrue(gradcheck(kl, [x.requires_grad_() for x in inputs]))
+
     def test_kl_exponential_family(self):
         for (p, _), (_, q) in self.finite_examples:
             if type(p) is type(q) and issubclass(type(p), ExponentialFamily):

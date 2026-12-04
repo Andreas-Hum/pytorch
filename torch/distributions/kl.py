@@ -36,6 +36,7 @@ from .poisson import Poisson
 from .transformed_distribution import TransformedDistribution
 from .uniform import Uniform
 from .utils import _sum_rightmost, euler_constant as _euler_gamma
+from .wishart import _mvdigamma, Wishart
 
 
 _KL_REGISTRY: dict[
@@ -507,6 +508,30 @@ def _kl_uniform_uniform(p, q):
     result = ((q.high - q.low) / (p.high - p.low)).log()
     result[(q.low > p.low) | (q.high < p.high)] = inf
     return result
+
+
+@register_kl(Wishart, Wishart)
+def _kl_wishart_wishart(p, q):
+    # From https://en.wikipedia.org/wiki/Wishart_distribution#KL-divergence
+    if p.event_shape != q.event_shape:
+        raise ValueError(
+            "KL-divergence between two Wishart distributions with different event "
+            "shapes cannot be computed"
+        )
+    n = p.event_shape[-1]
+    p_tril = p._unbroadcasted_scale_tril
+    q_tril = q._unbroadcasted_scale_tril
+    half_logdet_ratio = q_tril.diagonal(dim1=-2, dim2=-1).log().sum(
+        -1
+    ) - p_tril.diagonal(dim1=-2, dim2=-1).log().sum(-1)
+    trace = _batch_trace_XXT(torch.linalg.solve_triangular(q_tril, p_tril, upper=False))
+    return (
+        q.df * half_logdet_ratio
+        + 0.5 * p.df * (trace - n)
+        + torch.mvlgamma(q.df / 2, n)
+        - torch.mvlgamma(p.df / 2, n)
+        + 0.5 * (p.df - q.df) * _mvdigamma(p.df / 2, n)
+    )
 
 
 # Different distributions
