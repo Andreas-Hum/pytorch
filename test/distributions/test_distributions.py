@@ -95,10 +95,12 @@ from torch.distributions.constraints import Constraint, is_dependent
 from torch.distributions.dirichlet import _Dirichlet_backward
 from torch.distributions.kl import _kl_expfamily_expfamily
 from torch.distributions.transforms import (
+    AbsTransform,
     AffineTransform,
     CatTransform,
     ExpTransform,
     identity_transform,
+    SoftmaxTransform,
     StackTransform,
 )
 from torch.distributions.utils import (
@@ -5771,6 +5773,7 @@ class TestKLDevice(DistributionsTestCase):
         exponential = pairwise(Exponential, [1.0, 2.5, 5.0, 10.0])
         gamma = pairwise(Gamma, [1.0, 2.5, 1.0, 2.5], [1.5, 1.5, 3.5, 3.5])
         gumbel = pairwise(Gumbel, [-2.0, 4.0, -3.0, 6.0], [1.0, 2.5, 1.0, 2.5])
+        halfcauchy = pairwise(HalfCauchy, [1.0, 2.0, 1.0, 2.0])
         halfnormal = pairwise(HalfNormal, [1.0, 2.0, 1.0, 2.0])
         inversegamma = pairwise(
             InverseGamma, [1.0, 2.5, 1.0, 2.5], [1.5, 1.5, 3.5, 3.5]
@@ -5840,6 +5843,7 @@ class TestKLDevice(DistributionsTestCase):
             (gamma, normal),
             (gumbel, gumbel),
             (gumbel, normal),
+            (halfcauchy, halfcauchy),
             (halfnormal, halfnormal),
             (independent, independent),
             (inversegamma, inversegamma),
@@ -6231,6 +6235,25 @@ class TestKLDevice(DistributionsTestCase):
         )
         self.assertEqual(kl_divergence(diag_normal, diag_normal).shape, (2,))
         self.assertEqual(kl_divergence(trans_dist, trans_dist).shape, (2,))
+
+    def test_kl_transformed_non_injective(self):
+        # Regression test for https://github.com/pytorch/pytorch/issues/202967
+        # |X| has the same law for X ~ N(-1, 1) and X ~ N(1, 1), and softmax(X) has the
+        # same law for X ~ N(m, I) and X ~ N(m + 1, I): the base KL is not the KL.
+        loc = torch.tensor([1.0, 0.0])
+        pairs = [
+            (Normal(-1.0, 1.0), Normal(1.0, 1.0), AbsTransform()),
+            (
+                MultivariateNormal(loc, torch.eye(2)),
+                MultivariateNormal(loc + 1, torch.eye(2)),
+                SoftmaxTransform(),
+            ),
+        ]
+        for p, q, t in pairs:
+            with self.assertRaises(NotImplementedError):
+                kl_divergence(
+                    TransformedDistribution(p, t), TransformedDistribution(q, t)
+                )
 
     @set_default_dtype(torch.double)
     def test_entropy_monte_carlo(self):

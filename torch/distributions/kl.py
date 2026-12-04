@@ -20,6 +20,7 @@ from .exponential import Exponential
 from .gamma import Gamma
 from .geometric import Geometric
 from .gumbel import Gumbel
+from .half_cauchy import HalfCauchy
 from .half_normal import HalfNormal
 from .independent import Independent
 from .laplace import Laplace
@@ -322,6 +323,12 @@ def _kl_geometric_geometric(p, q):
     return -p.entropy() - torch.log1p(-q.probs) / p.probs - q.logits
 
 
+@register_kl(HalfCauchy, HalfCauchy)
+def _kl_halfcauchy_halfcauchy(p, q):
+    # Both base distributions are symmetric about 0, so folding keeps their KL.
+    return _kl_cauchy_cauchy(p.base_dist, q.base_dist)
+
+
 @register_kl(HalfNormal, HalfNormal)
 def _kl_halfnormal_halfnormal(p, q):
     return _kl_normal_normal(p.base_dist, q.base_dist)
@@ -498,6 +505,9 @@ def _kl_transformed_transformed(p, q):
     if p.transforms != q.transforms:
         raise NotImplementedError
     if p.event_shape != q.event_shape:
+        raise NotImplementedError
+    # KL(T(P) || T(Q)) = KL(P || Q) only holds for injective T.
+    if not all(t.bijective for t in p.transforms):
         raise NotImplementedError
     return kl_divergence(p.base_dist, q.base_dist)
 
