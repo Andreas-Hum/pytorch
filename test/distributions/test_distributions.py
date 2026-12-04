@@ -6199,6 +6199,28 @@ class TestKLDevice(DistributionsTestCase):
         )
         self.assertEqual(kl_divergence(Uniform(0, 1), Beta(1, 1)), 0)
 
+    def test_kl_categorical_masked_logits(self):
+        # Regression test for https://github.com/pytorch/pytorch/issues/202965
+        # Classes masked out of p with -inf logits (also in q, or only in p) must not
+        # make the gradient NaN. Expected: the KL over the support of p and its
+        # gradient p_k * (log p_k - log q_k - KL), which is 0 for masked classes.
+        p_logits = torch.tensor(
+            [[0.5, -1.0, 2.0, -inf], [0.5, -1.0, 2.0, -inf], [0.3, -inf, -inf, 1.2]],
+            requires_grad=True,
+        )
+        q_logits = torch.tensor(
+            [[0.0, 1.0, -0.5, -inf], [0.0, 1.0, -0.5, 0.3], [-0.7, 0.4, -inf, 0.0]]
+        )
+        log_p = p_logits.detach().log_softmax(-1)
+        log_ratio = torch.where(log_p > -inf, log_p - q_logits.log_softmax(-1), 0.0)
+        expected_kl = (log_p.exp() * log_ratio).sum(-1)
+        expected_grad = log_p.exp() * (log_ratio - expected_kl.unsqueeze(-1))
+        for Dist in (Categorical, OneHotCategorical):
+            kl = kl_divergence(Dist(logits=p_logits), Dist(logits=q_logits))
+            (actual_grad,) = grad(kl.sum(), p_logits)
+            self.assertEqual(kl, expected_kl)
+            self.assertEqual(actual_grad, expected_grad)
+
     def test_kl_shape(self):
         for Dist, params in _get_examples():
             for i, param in enumerate(params):
